@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::audio::stt_server;
 use crate::conversation::prompt::{Tone, DEFAULT_COMPANION_NAME};
 use crate::error::{CoreError, Result};
 use crate::providers::anthropic;
@@ -94,6 +95,18 @@ pub enum SpeakReplies {
     Never,
 }
 
+/// Where speech-to-text runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SttEngine {
+    /// whisper.cpp inside Tandem, with a downloaded model (default).
+    #[default]
+    Local,
+    /// A whisper.cpp server on a computer the user controls (`stt_server_url`).
+    Server,
+}
+
 /// Voice settings (M2). The chosen voice lives in `profile.companion.voice_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -106,8 +119,13 @@ pub struct VoiceSettings {
     pub speak_replies: SpeakReplies,
     /// Speak gentle check-in lines out loud.
     pub speak_checkins: bool,
-    /// whisper.cpp model name, e.g. `base.en`.
+    pub stt_engine: SttEngine,
+    /// whisper.cpp model name, e.g. `base.en` (used when `stt_engine` is `Local`).
     pub stt_model: String,
+    /// whisper-server endpoint, e.g. `http://192.168.1.20:8178/inference` (used when
+    /// `stt_engine` is `Server`). Audio only goes there if the host is local or confirmed in
+    /// `ollama.confirmed_hosts`; `router::privacy` enforces this.
+    pub stt_server_url: String,
     /// 0.5–2.0, 1.0 = normal.
     pub speech_rate: f32,
     /// 0.0–1.0.
@@ -131,7 +149,9 @@ impl Default for VoiceSettings {
             mute: false,
             speak_replies: SpeakReplies::VoiceTurns,
             speak_checkins: true,
+            stt_engine: SttEngine::Local,
             stt_model: "base.en".into(),
+            stt_server_url: String::new(),
             speech_rate: 1.0,
             volume: 0.9,
             ptt_shortcut: "CommandOrControl+Shift+Space".into(),
@@ -227,6 +247,7 @@ impl Settings {
         if self.voice.stt_model.trim().is_empty() {
             self.voice.stt_model = VoiceSettings::default().stt_model;
         }
+        self.voice.stt_server_url = stt_server::normalise_url(&self.voice.stt_server_url);
         self
     }
 }
@@ -310,6 +331,22 @@ mod tests {
         assert_eq!(s.ollama.confirmed_hosts, vec!["gpu.lan".to_string()]);
         assert_eq!(s.anthropic.effort, "low");
         assert_eq!(s.anthropic.model, anthropic::DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn stt_server_url_normalised() {
+        let mut s = Settings::default();
+        s.voice.stt_server_url = " 192.168.1.20:8178 ".into();
+        let s = s.normalised();
+        assert_eq!(
+            s.voice.stt_server_url,
+            "http://192.168.1.20:8178/inference"
+        );
+        assert_eq!(s.voice.stt_engine, SttEngine::Local);
+        let old: Settings =
+            serde_json::from_str(r#"{"voice": {"enabled": true}}"#).unwrap_or_default();
+        assert_eq!(old.voice.stt_engine, SttEngine::Local);
+        assert_eq!(old.voice.stt_server_url, "");
     }
 
     #[test]

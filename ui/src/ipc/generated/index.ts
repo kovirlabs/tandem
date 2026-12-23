@@ -29,6 +29,7 @@ export type { SessionSnapshot } from "./SessionSnapshot";
 export type { SessionTick } from "./SessionTick";
 export type { Settings } from "./Settings";
 export type { SpeakReplies } from "./SpeakReplies";
+export type { SttEngine } from "./SttEngine";
 export type { SttModelInfo } from "./SttModelInfo";
 export type { Subtask } from "./Subtask";
 export type { Tone } from "./Tone";

@@ -178,7 +178,7 @@ An optional, stylized (cartoon or flat illustration, not photoreal) human co-wor
 | Secrets | OS keychain (`keyring` crate) | Keys never touch disk in plain text. |
 | Local LLM | **Ollama** HTTP API (localhost or LAN) | Chat and vision models (e.g. Llama, Qwen-VL, Gemma vision variants). |
 | Cloud LLM | Provider adapters: Anthropic, OpenAI-compatible (covers OpenAI, OpenRouter, Groq, LM Studio, vLLM) | Bring your own key. One interface. |
-| STT | Local **whisper.cpp** sidecar (default) · cloud STT adapter (optional) | Works offline. |
+| STT | Local **whisper.cpp** sidecar (default) · whisper.cpp server on a LAN host the user confirmed they control (optional, ADR 0005) · cloud STT adapter (optional) | Works offline. The LAN option lets a laptop use a stronger desktop. |
 | TTS | Local **Piper** (default, GPL-3.0-or-later via OHF-Voice/piper1-gpl) · optional Kokoro or cloud TTS adapter | Fast, offline voices. Each Piper voice model carries its own license (see its model card). |
 | VAD | Silero VAD (ONNX) in the Rust core | Hands-free mode and barge-in. |
 | Presence detector (P1) | Small ONNX face or person detector | Cheap checks between vision calls. |

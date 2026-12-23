@@ -72,4 +72,5 @@ export const downloadVoice = (id: string) => invoke<null>("download_voice", { id
 export const previewVoice = (id: string, text: string) => invoke<null>("preview_voice", { id, text });
 export const listSttModels = () => invoke<SttModelInfo[]>("list_stt_models");
 export const downloadSttModel = (id: string) => invoke<null>("download_stt_model", { id });
+export const downloadVadModel = () => invoke<null>("download_vad_model");
 export const listInputDevices = () => invoke<string[]>("list_input_devices");

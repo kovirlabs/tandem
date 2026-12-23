@@ -8,7 +8,7 @@ const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn<(cmd: string, args?
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 
 function setPhase(phase: VoicePhase) {
-  useApp.setState({ voice: { phase, hands_free: false, stt_ready: true, tts_ready: true, problem: null } });
+  useApp.setState({ voice: { phase, hands_free: false, stt_ready: true, vad_ready: true, tts_ready: true, problem: null } });
 }
 
 describe("MicButton", () => {

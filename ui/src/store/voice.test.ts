@@ -1,6 +1,6 @@
 import { useApp } from "./app";
 
-const ready = { phase: "ready" as const, hands_free: false, stt_ready: true, tts_ready: true, problem: null };
+const ready = { phase: "ready" as const, hands_free: false, stt_ready: true, vad_ready: true, tts_ready: true, problem: null };
 
 describe("voice store", () => {
   beforeEach(() => useApp.setState({ voice: null, micLevel: 0, speakerLevel: null, downloads: {}, character: "idle" }));

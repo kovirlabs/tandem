@@ -3,9 +3,14 @@ import type { VoicePhase } from "./VoicePhase";
 
 export type VoiceStatus = { phase: VoicePhase, hands_free: boolean, 
 /**
- * The speech-to-text model is downloaded and loaded.
+ * Speech-to-text can run: the model is downloaded, or a speech server the user
+ * confirmed they control is set up.
  */
-stt_ready: boolean, 
+stt_ready: boolean,
+/**
+ * The voice-detection model hands-free listening needs is downloaded.
+ */
+vad_ready: boolean,
 /**
  * The selected voice is downloaded and loaded.
  */

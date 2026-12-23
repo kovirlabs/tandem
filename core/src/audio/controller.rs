@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use super::capture::{rms_level, CpalMic, MicSource};
 use super::models;
 use super::stt::{clean_transcript, stt_model_file, stt_model_ids, WhisperStt};
+use super::stt_server::WhisperServerStt;
 use super::vad::{
     vad_model_file, BargeIn, SegmentEvent, Segmenter, SegmenterConfig, SileroVad, VadModel,
     VAD_FRAME, VAD_MODEL_ID,
@@ -32,8 +33,9 @@ use crate::conversation::Via;
 use crate::error::{CoreError, Result};
 use crate::events::{CoreEvent, EventSink};
 use crate::providers::Modality;
+use crate::router::locality;
 use crate::router::privacy::{self, Consent};
-use crate::settings::{Profile, SpeakReplies, VoiceSettings};
+use crate::settings::{Profile, SpeakReplies, SttEngine, VoiceSettings};
 
 /// Nothing (or only noise) was heard; nothing was sent.
 pub const PROBLEM_NOT_HEARD: &str = "voice.not_heard";
@@ -49,6 +51,12 @@ pub const PROBLEM_STT_MISSING: &str = "voice.error.stt_missing";
 pub const PROBLEM_VAD_MISSING: &str = "voice.error.vad_missing";
 /// Speech-to-text failed.
 pub const PROBLEM_STT_FAILED: &str = "voice.error.stt_failed";
+/// Speech server chosen but no address entered.
+pub const PROBLEM_STT_SERVER_MISSING: &str = "voice.error.stt_server_missing";
+/// Speech server address isn't a host the user confirmed they control, so audio can't go there.
+pub const PROBLEM_STT_SERVER_UNCONFIRMED: &str = "voice.error.stt_server_unconfirmed";
+/// The speech server didn't answer or returned an error.
+pub const PROBLEM_STT_SERVER: &str = "voice.error.stt_server";
 /// Hands-free listening couldn't start (no async runtime, VAD failed to load…).
 pub const PROBLEM_HANDS_FREE: &str = "voice.error.hands_free";
 
@@ -68,6 +76,10 @@ const QUIET_POLLS: u32 = 3;
 
 type SttLoader =
     Arc<dyn Fn(&Path) -> std::result::Result<Arc<dyn SttProvider>, AudioError> + Send + Sync>;
+/// Builds a network speech-to-text client from (url, confirmed hosts). Never sends anything.
+type SttServerFactory = Arc<
+    dyn Fn(&str, &[String]) -> std::result::Result<Arc<dyn SttProvider>, AudioError> + Send + Sync,
+>;
 type VadLoader =
     Arc<dyn Fn(&Path) -> std::result::Result<Box<dyn VadModel>, AudioError> + Send + Sync>;
 
@@ -83,12 +95,15 @@ fn problem_for(e: &AudioError) -> &'static str {
         AudioError::PermissionDenied => PROBLEM_MIC_DENIED,
         AudioError::ModelMissing(_) => PROBLEM_STT_MISSING,
         AudioError::Stt(_) | AudioError::Privacy(_) => PROBLEM_STT_FAILED,
+        AudioError::SttServer(_) => PROBLEM_STT_SERVER,
         _ => PROBLEM_MIC,
     }
 }
 
 struct State {
     settings: VoiceSettings,
+    /// Hosts the user confirmed they control (shared with the Ollama setting).
+    confirmed_hosts: Vec<String>,
     companion_name: String,
     /// Phase while voice is enabled and the model is present (`status()` reports `Off` otherwise).
     phase: VoicePhase,
@@ -153,7 +168,9 @@ pub struct VoiceController {
     mic: RwLock<Arc<dyn MicSource>>,
     mic_running: Mutex<bool>,
     stt_loader: RwLock<SttLoader>,
+    stt_server_factory: RwLock<SttServerFactory>,
     vad_loader: RwLock<VadLoader>,
+    /// Cached engine, keyed by `stt_key()`.
     stt: tokio::sync::Mutex<Option<(String, Arc<dyn SttProvider>)>>,
     state: Mutex<State>,
     capture: Arc<Capture>,
@@ -190,6 +207,9 @@ impl VoiceController {
         stt_loader: SttLoader,
         vad_loader: VadLoader,
     ) -> Arc<Self> {
+        let stt_server_factory: SttServerFactory = Arc::new(|url: &str, hosts: &[String]| {
+            Ok(Arc::new(WhisperServerStt::new(url, hosts)?) as Arc<dyn SttProvider>)
+        });
         let capture = Arc::new(Capture {
             sink: sink.clone(),
             ptt_on: AtomicBool::new(false),
@@ -207,10 +227,12 @@ impl VoiceController {
             mic: RwLock::new(mic),
             mic_running: Mutex::new(false),
             stt_loader: RwLock::new(stt_loader),
+            stt_server_factory: RwLock::new(stt_server_factory),
             vad_loader: RwLock::new(vad_loader),
             stt: tokio::sync::Mutex::new(None),
             state: Mutex::new(State {
                 settings: VoiceSettings::default(),
+                confirmed_hosts: Vec::new(),
                 companion_name: String::new(),
                 phase: VoicePhase::Ready,
                 problem: None,
@@ -236,6 +258,20 @@ impl VoiceController {
         if let Ok(mut g) = self.vad_loader.write() {
             *g = vad_loader;
         }
+    }
+
+    /// Tests: swap in a fake network speech client factory.
+    #[cfg(test)]
+    fn set_server_factory(&self, f: SttServerFactory) {
+        if let Ok(mut g) = self.stt_server_factory.write() {
+            *g = f;
+        }
+    }
+
+    /// Hosts the user confirmed they control (`ollama.confirmed_hosts`). Call before
+    /// `apply_settings`, which publishes the resulting status.
+    pub fn set_confirmed_hosts(&self, hosts: &[String]) {
+        self.with_state(|st| st.confirmed_hosts = hosts.to_vec());
     }
 
     /// Called once by `Core` after construction so the controller can send voice turns
@@ -265,7 +301,10 @@ impl VoiceController {
             let name = Some(voice.input_device.clone()).filter(|n| !n.trim().is_empty());
             self.mic().set_device(name);
         }
-        if old.stt_model != voice.stt_model {
+        if old.stt_model != voice.stt_model
+            || old.stt_engine != voice.stt_engine
+            || old.stt_server_url != voice.stt_server_url
+        {
             // Free the old model now; the new one loads lazily on next use.
             if let Ok(mut g) = self.stt.try_lock() {
                 *g = None;
@@ -288,18 +327,19 @@ impl VoiceController {
             ),
             Err(_) => return VoiceStatus::default(),
         };
-        let stt_ready = self.stt_present(&settings.stt_model);
+        let stt_check = self.stt_check();
         let (phase, problem) = if !settings.enabled {
             (VoicePhase::Off, None)
-        } else if !stt_ready {
-            (VoicePhase::Off, Some(PROBLEM_STT_MISSING.to_string()))
+        } else if let Err((missing, _)) = &stt_check {
+            (VoicePhase::Off, Some((*missing).to_string()))
         } else {
             (phase, problem)
         };
         VoiceStatus {
             phase,
             hands_free,
-            stt_ready,
+            stt_ready: stt_check.is_ok(),
+            vad_ready: self.vad_present(),
             tts_ready: self.speaker.ready(),
             problem,
         }
@@ -308,14 +348,13 @@ impl VoiceController {
     /// Start recording (push-to-talk pressed). Stops any companion speech first.
     pub async fn ptt_start(&self) -> Result<()> {
         self.remember_runtime();
-        let (enabled, model) =
-            self.with_state(|st| (st.settings.enabled, st.settings.stt_model.clone()));
+        let enabled = self.with_state(|st| st.settings.enabled);
         if !enabled {
             return Err(AudioError::Disabled.into());
         }
-        if !self.stt_present(&model) {
+        if let Err((_, e)) = self.stt_check() {
             self.emit_status();
-            return Err(AudioError::ModelMissing("speech".into()).into());
+            return Err(e.into());
         }
         let already = self.with_state(|st| {
             let was = st.ptt_active;
@@ -399,6 +438,17 @@ impl VoiceController {
         Ok(())
     }
 
+    /// User-initiated download of just the voice-detection model hands-free needs (for when
+    /// speech-to-text runs on a server and no whisper model is downloaded here).
+    pub async fn download_vad_model(&self) -> Result<()> {
+        let sink = self.sink.clone();
+        let progress = move |p| sink.emit(CoreEvent::Download(p));
+        models::ensure(&self.models_dir, &vad_model_file(), VAD_MODEL_ID, &progress).await?;
+        self.reconcile_hands_free();
+        self.emit_status();
+        Ok(())
+    }
+
     /// Names of available input devices for the Settings picker.
     pub fn input_devices(&self) -> Vec<String> {
         self.mic().devices()
@@ -437,6 +487,42 @@ impl VoiceController {
 
     fn stt_present(&self, model: &str) -> bool {
         stt_model_file(model).is_some_and(|f| models::is_present(&self.models_dir, &f))
+    }
+
+    fn vad_present(&self) -> bool {
+        models::is_present(&self.models_dir, &vad_model_file())
+    }
+
+    /// Can speech-to-text run with the current settings? On failure: the `problem` key and
+    /// the error to return. For a server this also applies the privacy gate up front, so the
+    /// user learns about an unconfirmed host before recording rather than after.
+    fn stt_check(&self) -> std::result::Result<(), (&'static str, AudioError)> {
+        let (settings, hosts) =
+            self.with_state(|st| (st.settings.clone(), st.confirmed_hosts.clone()));
+        match settings.stt_engine {
+            SttEngine::Local if self.stt_present(&settings.stt_model) => Ok(()),
+            SttEngine::Local => Err((
+                PROBLEM_STT_MISSING,
+                AudioError::ModelMissing("speech".into()),
+            )),
+            SttEngine::Server if settings.stt_server_url.trim().is_empty() => Err((
+                PROBLEM_STT_SERVER_MISSING,
+                AudioError::SttServer("no speech server address".into()),
+            )),
+            SttEngine::Server => {
+                let loc = locality::classify(&settings.stt_server_url, &hosts);
+                privacy::check(Modality::Audio, loc, Consent::default())
+                    .map_err(|e| (PROBLEM_STT_SERVER_UNCONFIRMED, AudioError::from(e)))
+            }
+        }
+    }
+
+    /// Identifies the engine the current settings call for.
+    fn stt_key(settings: &VoiceSettings, hosts: &[String]) -> String {
+        match settings.stt_engine {
+            SttEngine::Local => format!("local:{}", settings.stt_model),
+            SttEngine::Server => format!("server:{}|{}", settings.stt_server_url, hosts.join(",")),
+        }
     }
 
     fn emit_status(&self) {
@@ -537,14 +623,26 @@ impl VoiceController {
     }
 
     async fn stt(&self) -> std::result::Result<Arc<dyn SttProvider>, AudioError> {
-        let model = self.with_state(|st| st.settings.stt_model.clone());
+        let (settings, hosts) =
+            self.with_state(|st| (st.settings.clone(), st.confirmed_hosts.clone()));
+        let key = Self::stt_key(&settings, &hosts);
         let mut cached = self.stt.lock().await;
         if let Some((id, provider)) = cached.as_ref() {
-            if *id == model {
+            if *id == key {
                 return Ok(Arc::clone(provider));
             }
         }
         *cached = None;
+        if settings.stt_engine == SttEngine::Server {
+            let factory = match self.stt_server_factory.read() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let provider = factory(&settings.stt_server_url, &hosts)?;
+            *cached = Some((key, Arc::clone(&provider)));
+            return Ok(provider);
+        }
+        let model = settings.stt_model;
         let file =
             stt_model_file(&model).ok_or_else(|| AudioError::ModelMissing("speech".into()))?;
         let path = models::path_of(&self.models_dir, &file);
@@ -558,7 +656,7 @@ impl VoiceController {
         let provider = tokio::task::spawn_blocking(move || loader(&path))
             .await
             .map_err(|e| AudioError::Stt(e.to_string()))??;
-        *cached = Some((model, Arc::clone(&provider)));
+        *cached = Some((key, Arc::clone(&provider)));
         Ok(provider)
     }
 
@@ -595,7 +693,8 @@ impl VoiceController {
                 return Err(e.into());
             }
         };
-        // M2 has no cloud speech consent: only local engines may hear the user.
+        // No cloud speech consent exists yet: only this device, or a network server the user
+        // confirmed they control, may hear the user. This gate runs on every utterance.
         if let Err(e) = privacy::check(Modality::Audio, stt.locality(), Consent::default()) {
             self.set_phase(VoicePhase::Ready, Some(PROBLEM_STT_FAILED));
             return Err(AudioError::from(e).into());
@@ -604,7 +703,7 @@ impl VoiceController {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!("speech-to-text failed");
-                self.set_phase(VoicePhase::Ready, Some(PROBLEM_STT_FAILED));
+                self.set_phase(VoicePhase::Ready, Some(problem_for(&e)));
                 return Err(e.into());
             }
         };
@@ -720,15 +819,10 @@ impl VoiceController {
     // ---- hands-free -------------------------------------------------------------------
 
     fn reconcile_hands_free(&self) {
-        let (want, running, model) = self.with_state(|st| {
-            (
-                st.settings.enabled && st.settings.hands_free,
-                st.hands_free,
-                st.settings.stt_model.clone(),
-            )
-        });
+        let (want, running) =
+            self.with_state(|st| (st.settings.enabled && st.settings.hands_free, st.hands_free));
         if want && !running {
-            if let Err(problem) = self.start_hands_free(&model) {
+            if let Err(problem) = self.start_hands_free() {
                 self.with_state(|st| st.problem = Some(problem.to_string()));
             }
         } else if !want && running {
@@ -736,10 +830,8 @@ impl VoiceController {
         }
     }
 
-    fn start_hands_free(&self, model: &str) -> std::result::Result<(), &'static str> {
-        if !self.stt_present(model) {
-            return Err(PROBLEM_STT_MISSING);
-        }
+    fn start_hands_free(&self) -> std::result::Result<(), &'static str> {
+        self.stt_check().map_err(|(problem, _)| problem)?;
         let vad_path = models::path_of(&self.models_dir, &vad_model_file());
         if !vad_path.is_file() {
             return Err(PROBLEM_VAD_MISSING);
@@ -1237,6 +1329,209 @@ mod tests {
         r.mic.feed(&speech(1.0));
         assert!(matches!(r.ctl.ptt_stop().await, Err(CoreError::Privacy(_))));
         assert_eq!(r.stt.calls.load(Ordering::SeqCst), 0, "audio never sent");
+    }
+
+    // ---- speech server (LAN whisper) ------------------------------------------------------
+
+    const SERVER_URL: &str = "http://192.168.1.20:8178/inference";
+
+    fn server_voice() -> VoiceSettings {
+        VoiceSettings {
+            stt_engine: SttEngine::Server,
+            stt_server_url: SERVER_URL.into(),
+            ..enabled()
+        }
+    }
+
+    /// Factory that records each (url, hosts) it was asked for and hands out `stt`.
+    fn recording_factory(
+        stt: Arc<dyn SttProvider>,
+    ) -> (SttServerFactory, Arc<Mutex<Vec<(String, Vec<String>)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let f: SttServerFactory = Arc::new(move |url: &str, hosts: &[String]| {
+            if let Ok(mut g) = log.lock() {
+                g.push((url.to_string(), hosts.to_vec()));
+            }
+            Ok(stt.clone())
+        });
+        (f, seen)
+    }
+
+    fn fake_with(locality: Locality, reply: &str) -> Arc<FakeStt> {
+        Arc::new(FakeStt {
+            replies: Mutex::new(VecDeque::from(vec![reply.to_string()])),
+            calls: AtomicUsize::new(0),
+            locality,
+        })
+    }
+
+    /// Server mode needs no whisper model on this device: an empty models dir.
+    fn empty_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[tokio::test]
+    async fn server_without_address_says_so() {
+        let voice = VoiceSettings {
+            stt_server_url: String::new(),
+            ..server_voice()
+        };
+        let r = rig_with(
+            FakeMic::default(),
+            FakeStt::new(&["hi"]),
+            voice,
+            empty_dir(),
+        );
+        let s = r.ctl.status();
+        assert_eq!(s.phase, VoicePhase::Off);
+        assert!(!s.stt_ready);
+        assert_eq!(s.problem.as_deref(), Some(PROBLEM_STT_SERVER_MISSING));
+        assert!(r.ctl.ptt_start().await.is_err());
+        assert!(!r.mic.is_running(), "mic never opened");
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_lan_server_is_refused_before_recording() {
+        let stt = fake_with(Locality::Lan { confirmed: false }, "secret");
+        let r = rig_with(FakeMic::default(), stt.clone(), server_voice(), empty_dir());
+        let (factory, seen) = recording_factory(stt.clone());
+        r.ctl.set_server_factory(factory);
+        let s = r.ctl.status();
+        assert_eq!(s.phase, VoicePhase::Off);
+        assert_eq!(s.problem.as_deref(), Some(PROBLEM_STT_SERVER_UNCONFIRMED));
+        assert!(matches!(
+            r.ctl.ptt_start().await,
+            Err(CoreError::Privacy(_))
+        ));
+        assert!(!r.mic.is_running(), "mic never opened");
+        assert_eq!(stt.calls.load(Ordering::SeqCst), 0, "audio never sent");
+        assert!(seen.lock().map(|g| g.is_empty()).unwrap_or(false));
+        // Hands-free refuses too.
+        let hf = VoiceSettings {
+            hands_free: true,
+            ..server_voice()
+        };
+        r.ctl.apply_settings(&hf, &Profile::default());
+        assert!(!r.ctl.status().hands_free);
+    }
+
+    #[tokio::test]
+    async fn cloud_server_is_refused_even_if_confirmed_elsewhere() {
+        let voice = VoiceSettings {
+            stt_server_url: "https://stt.example.com/inference".into(),
+            ..server_voice()
+        };
+        let r = rig_with(
+            FakeMic::default(),
+            FakeStt::new(&["hi"]),
+            voice.clone(),
+            empty_dir(),
+        );
+        r.ctl.set_confirmed_hosts(&["192.168.1.20".into()]);
+        r.ctl.apply_settings(&voice, &Profile::default());
+        assert_eq!(
+            r.ctl.status().problem.as_deref(),
+            Some(PROBLEM_STT_SERVER_UNCONFIRMED)
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_lan_server_transcribes() {
+        let stt = fake_with(Locality::Lan { confirmed: true }, "Help me start my essay.");
+        let r = rig_with(FakeMic::default(), stt.clone(), server_voice(), empty_dir());
+        let (factory, seen) = recording_factory(stt.clone());
+        r.ctl.set_server_factory(factory);
+        r.ctl.set_confirmed_hosts(&["192.168.1.20".into()]);
+        r.ctl.apply_settings(&server_voice(), &Profile::default());
+        let s = r.ctl.status();
+        assert!(s.stt_ready, "no whisper model needed on this device");
+        assert_eq!(s.problem, None);
+
+        assert!(r.ctl.ptt_start().await.is_ok());
+        r.mic.feed(&speech(1.0));
+        let text = r.ctl.ptt_stop().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(text, "Help me start my essay.");
+        assert_eq!(stt.calls.load(Ordering::SeqCst), 1);
+        let seen = seen.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            seen,
+            vec![(SERVER_URL.to_string(), vec!["192.168.1.20".to_string()])]
+        );
+
+        // The client is reused for the next turn, and rebuilt when the address changes.
+        assert!(r.ctl.ptt_start().await.is_ok());
+        r.mic.feed(&speech(1.0));
+        assert!(r.ctl.ptt_stop().await.is_ok());
+        assert_eq!(stt.calls.load(Ordering::SeqCst), 2);
+        let moved = VoiceSettings {
+            stt_server_url: "http://192.168.1.20:9000/inference".into(),
+            ..server_voice()
+        };
+        r.ctl.apply_settings(&moved, &Profile::default());
+        assert!(r.ctl.ptt_start().await.is_ok());
+        r.mic.feed(&speech(1.0));
+        assert!(r.ctl.ptt_stop().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn server_reporting_wrong_locality_is_still_gated_per_utterance() {
+        // Defence in depth: even if the address looks confirmed, the client's own locality
+        // goes through the privacy gate before any audio is handed to it.
+        let stt = fake_with(Locality::Cloud, "secret");
+        let r = rig_with(FakeMic::default(), stt.clone(), server_voice(), empty_dir());
+        let (factory, _) = recording_factory(stt.clone());
+        r.ctl.set_server_factory(factory);
+        r.ctl.set_confirmed_hosts(&["192.168.1.20".into()]);
+        r.ctl.apply_settings(&server_voice(), &Profile::default());
+        assert!(r.ctl.ptt_start().await.is_ok());
+        r.mic.feed(&speech(1.0));
+        assert!(matches!(r.ctl.ptt_stop().await, Err(CoreError::Privacy(_))));
+        assert_eq!(stt.calls.load(Ordering::SeqCst), 0, "audio never sent");
+    }
+
+    struct DownStt;
+    #[async_trait]
+    impl SttProvider for DownStt {
+        fn locality(&self) -> Locality {
+            Locality::Lan { confirmed: true }
+        }
+        async fn transcribe(&self, _clip: AudioClip) -> std::result::Result<String, AudioError> {
+            Err(AudioError::SttServer("connection refused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_server_maps_to_problem() {
+        let r = rig_with(
+            FakeMic::default(),
+            FakeStt::new(&["hi"]),
+            server_voice(),
+            empty_dir(),
+        );
+        let (factory, _) = recording_factory(Arc::new(DownStt));
+        r.ctl.set_server_factory(factory);
+        r.ctl.set_confirmed_hosts(&["192.168.1.20".into()]);
+        r.ctl.apply_settings(&server_voice(), &Profile::default());
+        assert!(r.ctl.ptt_start().await.is_ok());
+        r.mic.feed(&speech(1.0));
+        assert!(r.ctl.ptt_stop().await.is_err());
+        let s = r.ctl.status();
+        assert_eq!(s.phase, VoicePhase::Ready);
+        assert_eq!(s.problem.as_deref(), Some(PROBLEM_STT_SERVER));
+    }
+
+    #[tokio::test]
+    async fn status_reports_vad_model() {
+        let r = rig_with(
+            FakeMic::default(),
+            FakeStt::new(&["hi"]),
+            server_voice(),
+            empty_dir(),
+        );
+        assert!(!r.ctl.status().vad_ready);
+        let r = rig(&["hi"]);
+        assert!(r.ctl.status().vad_ready);
     }
 
     #[tokio::test]

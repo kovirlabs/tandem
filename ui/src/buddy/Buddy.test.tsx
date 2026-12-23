@@ -16,10 +16,10 @@ describe("Buddy", () => {
 
 describe("Buddy voice", () => {
   it("offers push-to-talk when voice is on and shows listening", () => {
-    useApp.setState({ lastCheckin: null, voice: { phase: "off", hands_free: false, stt_ready: false, tts_ready: false, problem: null } });
+    useApp.setState({ lastCheckin: null, voice: { phase: "off", hands_free: false, stt_ready: false, vad_ready: false, tts_ready: false, problem: null } });
     const { container, rerender } = render(<Buddy />);
     expect(screen.queryByRole("button", { name: /Talk to/ })).toBeNull();
-    useApp.setState({ voice: { phase: "listening", hands_free: false, stt_ready: true, tts_ready: true, problem: null } });
+    useApp.setState({ voice: { phase: "listening", hands_free: false, stt_ready: true, vad_ready: true, tts_ready: true, problem: null } });
     rerender(<Buddy />);
     expect(screen.getByRole("button", { name: /Done talking/ })).toHaveAttribute("aria-pressed", "true");
     expect(container.querySelector(".buddy.voice-listening")).not.toBeNull();

@@ -215,6 +215,12 @@ pub async fn download_stt_model(core: CoreState<'_>, id: String) -> Result<()> {
     core.voice().download_stt_model(&id).await
 }
 
+/// Only ever called from an explicit Download click in Settings (rule 10).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn download_vad_model(core: CoreState<'_>) -> Result<()> {
+    core.voice().download_vad_model().await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_input_devices(core: CoreState<'_>) -> Vec<String> {
     core.voice().input_devices()
@@ -256,6 +262,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         preview_voice,
         list_stt_models,
         download_stt_model,
+        download_vad_model,
         list_input_devices,
     ]
 }

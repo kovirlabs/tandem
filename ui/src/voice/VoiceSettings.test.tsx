@@ -33,7 +33,9 @@ const settings: Settings = {
     mute: false,
     speak_replies: "voice_turns",
     speak_checkins: true,
+    stt_engine: "local",
     stt_model: "base.en",
+    stt_server_url: "",
     speech_rate: 1,
     volume: 0.9,
     ptt_shortcut: "CommandOrControl+Shift+Space",
@@ -125,7 +127,58 @@ describe("Settings → Voice", () => {
 
   it("shows friendly copy for a voice problem", async () => {
     setup();
-    useApp.setState({ voice: { phase: "off", hands_free: false, stt_ready: false, tts_ready: false, problem: "voice.error.stt_missing" } });
+    useApp.setState({ voice: { phase: "off", hands_free: false, stt_ready: false, vad_ready: false, tts_ready: false, problem: "voice.error.stt_missing" } });
     expect(await screen.findByText(/speech model isn't downloaded yet/)).toBeInTheDocument();
+  });
+
+  it("speech server: address field, host confirmation shared with Ollama, no model download", async () => {
+    const user = userEvent.setup();
+    setup();
+    await screen.findByRole("button", { name: /huggingface\.co.*148 MB/ });
+    await user.click(screen.getByRole("radio", { name: "On a speech server on my network" }));
+    expect(screen.queryByLabelText("Speech recognition model")).toBeNull();
+    expect(screen.queryByRole("button", { name: /huggingface\.co.*148 MB/ })).toBeNull();
+    expect(screen.getByText(/Recordings go only to your speech server/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Speech server address"), "http://192.168.1.20:8178/inference");
+    const confirm = screen.getByRole("checkbox", { name: /I control this computer \(192\.168\.86\.43\)/ });
+    expect(confirm).not.toBeChecked();
+    await user.click(confirm);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called("update_settings")).toHaveLength(1));
+    const [, args] = called("update_settings")[0] ?? [];
+    const saved = (args as { settings: Settings }).settings;
+    expect(saved.voice.stt_engine).toBe("server");
+    expect(saved.voice.stt_server_url).toBe("http://192.168.1.20:8178/inference");
+    expect(saved.ollama.confirmed_hosts).toEqual(["192.168.1.20"]);
+    expect(called("download_stt_model")).toHaveLength(0);
+  });
+
+  it("speech server: warns that a non-network address won't get recordings", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.click(await screen.findByRole("radio", { name: "On a speech server on my network" }));
+    await user.type(screen.getByLabelText("Speech server address"), "https://stt.example.com");
+    expect(screen.getByText(/isn't on your network/)).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /I control this computer/ })).toBeNull();
+  });
+
+  it("speech server: offers the voice-detection download only for hands-free without it", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.click(await screen.findByRole("radio", { name: "On a speech server on my network" }));
+    useApp.setState({ voice: { phase: "ready", hands_free: false, stt_ready: true, vad_ready: false, tts_ready: true, problem: null } });
+    const button = await screen.findByRole("button", { name: /voice detection for hands-free from github\.com/ });
+    expect(called("download_vad_model")).toHaveLength(0);
+    await user.click(button);
+    expect(called("download_vad_model")).toHaveLength(1);
+    useApp.setState({ voice: { phase: "ready", hands_free: false, stt_ready: true, vad_ready: true, tts_ready: true, problem: null } });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /voice detection for hands-free/ })).toBeNull());
+  });
+
+  it("shows friendly copy for speech server problems", async () => {
+    setup();
+    useApp.setState({ voice: { phase: "off", hands_free: false, stt_ready: false, vad_ready: false, tts_ready: false, problem: "voice.error.stt_server_unconfirmed" } });
+    expect(await screen.findByText(/only go to a speech server you control/)).toBeInTheDocument();
   });
 });

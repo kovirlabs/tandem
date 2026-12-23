@@ -203,6 +203,8 @@ impl Core {
         let profile = self.profile();
         self.speaker
             .apply_settings(&settings.voice, profile.companion.voice_id.as_deref());
+        self.voice
+            .set_confirmed_hosts(&settings.ollama.confirmed_hosts);
         self.voice.apply_settings(&settings.voice, &profile);
     }
 

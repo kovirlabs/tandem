@@ -3,7 +3,7 @@
 //! Plan: `docs/superpowers/plans/2026-11-08-m2-voice.md`.
 //!
 //! Ownership (parallel build, do not edit files you don't own):
-//! - **input**  — `capture.rs`, `stt.rs`, `vad.rs`, `wake.rs`, `controller.rs`
+//! - **input**  — `capture.rs`, `stt.rs`, `stt_server.rs`, `vad.rs`, `wake.rs`, `controller.rs`
 //! - **output** — `sentences.rs`, `tts.rs`, `playback.rs`, `speaker.rs`
 //! - **shared** (lead) — this file, `models.rs`, `tap.rs`
 //!
@@ -18,6 +18,7 @@ pub mod playback;
 pub mod sentences;
 pub mod speaker;
 pub mod stt;
+pub mod stt_server;
 pub mod tap;
 pub mod tts;
 pub mod vad;
@@ -78,6 +79,9 @@ pub enum AudioError {
     Download(String),
     #[error("speech-to-text failed: {0}")]
     Stt(String),
+    /// The network speech server is unreachable or answered with an error.
+    #[error("speech server: {0}")]
+    SttServer(String),
     #[error("text-to-speech failed: {0}")]
     Tts(String),
     #[error("audio device error: {0}")]
@@ -162,8 +166,11 @@ pub enum VoicePhase {
 pub struct VoiceStatus {
     pub phase: VoicePhase,
     pub hands_free: bool,
-    /// The speech-to-text model is downloaded and loaded.
+    /// Speech-to-text can run: the model is downloaded, or a speech server the user
+    /// confirmed they control is set up.
     pub stt_ready: bool,
+    /// The voice-detection model hands-free listening needs is downloaded.
+    pub vad_ready: bool,
     /// The selected voice is downloaded and loaded.
     pub tts_ready: bool,
     /// i18n key for a problem to show (e.g. `voice.error.no_mic`), if any.

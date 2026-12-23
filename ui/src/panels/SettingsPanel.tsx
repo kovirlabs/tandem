@@ -5,30 +5,13 @@ import { CHARACTER_IDS } from "../character/registry";
 import { act } from "../store/actions";
 import { useApp } from "../store/app";
 import { VoiceSettings } from "../voice/VoiceSettings";
+import { hostOf, looksLikeLan } from "../net";
 
 const TONES: Tone[] = ["calm", "cheerful", "dry_humor", "minimal"];
 const MODES: CheckinMode[] = ["silent", "gentle", "conversational"];
 const EFFORTS = ["low", "medium", "high"] as const;
 
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-/** Mirrors core/src/router/locality.rs closely enough for a UI hint; the core decides. */
-export function looksLikeLan(host: string): boolean {
-  return (
-    /^(10\.|192\.168\.|169\.254\.)/.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
-    /\.(local|lan|home\.arpa)$/.test(host) ||
-    /^f[cd][0-9a-f]{2}:/.test(host) ||
-    host.startsWith("fe80:")
-  );
-}
+export { looksLikeLan };
 
 export function localityLabel(status: ProviderStatus | null): string {
   if (!status) return "";
@@ -278,6 +261,8 @@ export function SettingsPanel({ onClose, focusSection }: { onClose: () => void; 
             voice={settings.voice}
             profile={profile}
             onVoice={setVoice}
+            confirmedHosts={settings.ollama.confirmed_hosts}
+            onConfirmedHosts={(confirmed_hosts) => setOllama({ confirmed_hosts })}
             onProfile={(p) => {
               setSaved(false);
               setProfile(p);

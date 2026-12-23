@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { commands, type DownloadProgress, type Profile, type SpeakReplies, type SttModelInfo, type VoiceInfo, type VoiceSettings as VoiceSettingsT } from "../ipc";
+import { commands, type DownloadProgress, type Profile, type SpeakReplies, type SttEngine, type SttModelInfo, type VoiceInfo, type VoiceSettings as VoiceSettingsT } from "../ipc";
 import { t } from "../i18n";
+import { hostOf, isLoopback, looksLikeLan } from "../net";
 import { act } from "../store/actions";
 import { useApp } from "../store/app";
 import { formatBytes } from "./format";
@@ -8,6 +9,11 @@ import { voiceProblemText } from "./problem";
 import { wakeNameWarning } from "./wake";
 
 const SPEAK_REPLIES: SpeakReplies[] = ["voice_turns", "always", "never"];
+const STT_ENGINES: SttEngine[] = ["local", "server"];
+/** Silero VAD download size (matches the estimate in core `stt_models`). */
+const VAD_SIZE_BYTES = 2_300_000;
+/** Download progress id for the VAD model (core `VAD_MODEL_ID`). */
+const VAD_KEY = "vad:silero";
 
 interface Lists {
   sttModels?: SttModelInfo[];
@@ -25,6 +31,9 @@ interface Props {
   voice: VoiceSettingsT;
   profile: Profile;
   onVoice: (patch: Partial<VoiceSettingsT>) => void;
+  /** Hosts the user confirmed they control (`ollama.confirmed_hosts`, shared). */
+  confirmedHosts: string[];
+  onConfirmedHosts: (hosts: string[]) => void;
   onProfile: (profile: Profile) => void;
 }
 
@@ -57,7 +66,7 @@ function DownloadStatus({ progress, model }: { progress: DownloadProgress | unde
  * and the button names huggingface.co first (rule 10). The voice is saved to
  * `profile.companion.voice_id` with the rest of the form and is never tied to appearance.
  */
-export function VoiceSettings({ voice, profile, onVoice, onProfile }: Props) {
+export function VoiceSettings({ voice, profile, onVoice, confirmedHosts, onConfirmedHosts, onProfile }: Props) {
   const name = profile.companion.name;
   const status = useApp((s) => s.voice);
   const micLevel = useApp((s) => s.micLevel);
@@ -100,6 +109,13 @@ export function VoiceSettings({ voice, profile, onVoice, onProfile }: Props) {
   const voiceKey = activeVoice ? `piper:${activeVoice.id}` : "";
   const setVoiceId = (id: string) => onProfile({ ...profile, companion: { ...profile.companion, voice_id: id || null } });
   const warnWake = wakeNameWarning(name);
+  const onServer = voice.stt_engine === "server";
+  const serverHost = hostOf(voice.stt_server_url.includes("://") ? voice.stt_server_url : `http://${voice.stt_server_url}`);
+  const serverConfirmed = confirmedHosts.includes(serverHost);
+  const toggleServerHost = (checked: boolean) => {
+    const others = confirmedHosts.filter((h) => h !== serverHost);
+    onConfirmedHosts(checked ? [...others, serverHost] : others);
+  };
 
   return (
     <fieldset id="settings-voice">
@@ -108,7 +124,7 @@ export function VoiceSettings({ voice, profile, onVoice, onProfile }: Props) {
         <input type="checkbox" checked={voice.enabled} onChange={(e) => onVoice({ enabled: e.target.checked })} aria-describedby="voice-enabled-help" />
         {t("settings.voice.enabled", { name })}
       </label>
-      <small id="voice-enabled-help">{t("settings.voice.enabled_help")}</small>
+      <small id="voice-enabled-help">{t(onServer ? "settings.voice.enabled_help_server" : "settings.voice.enabled_help")}</small>
       {status?.problem && (
         <p className="status warn" role="status">
           {voiceProblemText(status.problem, name)}
@@ -119,25 +135,67 @@ export function VoiceSettings({ voice, profile, onVoice, onProfile }: Props) {
         <small>{t("settings.voice.download_note")}</small>
       </p>
 
-      <label htmlFor="stt-model">{t("settings.voice.stt_model")}</label>
-      <select id="stt-model" value={voice.stt_model} onChange={(e) => onVoice({ stt_model: e.target.value })}>
-        {[...new Set([voice.stt_model, ...sttModels.map((m) => m.id)])].map((id) => {
-          const m = sttModels.find((x) => x.id === id);
-          const size = m ? formatBytes(m.size_bytes) : "?";
-          return (
-            <option key={id} value={id}>
-              {t("settings.voice.stt_option", { id, size })}
-              {m?.downloaded ? ` · ${t("settings.voice.downloaded")}` : ""}
-            </option>
-          );
-        })}
-      </select>
-      {stt && !stt.downloaded && (
-        <button type="button" onClick={() => void download(sttKey, () => commands.downloadSttModel(stt.id))} disabled={busy[sttKey]} aria-describedby="download-note">
-          {t("settings.voice.download_stt", { size: formatBytes(stt.size_bytes) })}
-        </button>
+      <div role="radiogroup" aria-label={t("settings.voice.stt_engine")}>
+        <span className="label">{t("settings.voice.stt_engine")}</span>
+        {STT_ENGINES.map((engine) => (
+          <label key={engine} className="radio">
+            <input type="radio" name="stt-engine" value={engine} checked={voice.stt_engine === engine} onChange={() => onVoice({ stt_engine: engine })} />
+            {t(`settings.voice.stt_engine.${engine}`)}
+          </label>
+        ))}
+      </div>
+
+      {onServer ? (
+        <>
+          <label htmlFor="stt-server-url">{t("settings.voice.stt_server_url")}</label>
+          <input
+            id="stt-server-url"
+            value={voice.stt_server_url}
+            placeholder="http://192.168.1.20:8178/inference"
+            onChange={(e) => onVoice({ stt_server_url: e.target.value })}
+            aria-describedby="stt-server-help"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <small id="stt-server-help">{t("settings.voice.stt_server_help")}</small>
+          {serverHost && looksLikeLan(serverHost) && (
+            <>
+              <label className="checkbox">
+                <input type="checkbox" checked={serverConfirmed} onChange={(e) => toggleServerHost(e.target.checked)} aria-describedby="stt-server-lan-help" />
+                {t("settings.lan_confirm", { host: serverHost })}
+              </label>
+              <small id="stt-server-lan-help">{t("settings.voice.stt_server_lan_help")}</small>
+            </>
+          )}
+          {serverHost && !looksLikeLan(serverHost) && !isLoopback(serverHost) && (
+            <small className="warn" role="note">
+              {t("settings.voice.stt_server_not_lan")}
+            </small>
+          )}
+        </>
+      ) : (
+        <>
+          <label htmlFor="stt-model">{t("settings.voice.stt_model")}</label>
+          <select id="stt-model" value={voice.stt_model} onChange={(e) => onVoice({ stt_model: e.target.value })}>
+            {[...new Set([voice.stt_model, ...sttModels.map((m) => m.id)])].map((id) => {
+              const m = sttModels.find((x) => x.id === id);
+              const size = m ? formatBytes(m.size_bytes) : "?";
+              return (
+                <option key={id} value={id}>
+                  {t("settings.voice.stt_option", { id, size })}
+                  {m?.downloaded ? ` · ${t("settings.voice.downloaded")}` : ""}
+                </option>
+              );
+            })}
+          </select>
+          {stt && !stt.downloaded && (
+            <button type="button" onClick={() => void download(sttKey, () => commands.downloadSttModel(stt.id))} disabled={busy[sttKey]} aria-describedby="download-note">
+              {t("settings.voice.download_stt", { size: formatBytes(stt.size_bytes) })}
+            </button>
+          )}
+          <DownloadStatus progress={downloads[sttKey]} model={voice.stt_model} />
+        </>
       )}
-      <DownloadStatus progress={downloads[sttKey]} model={voice.stt_model} />
 
       <label htmlFor="voice-id">{t("settings.voice.voice", { name })}</label>
       <select id="voice-id" value={selectedVoiceId} onChange={(e) => setVoiceId(e.target.value)} aria-describedby="voice-id-help">
@@ -231,6 +289,14 @@ export function VoiceSettings({ voice, profile, onVoice, onProfile }: Props) {
           {t("settings.voice.hands_free")}
         </label>
         <small id="hands-free-help">{t("settings.voice.hands_free_help", { name })}</small>
+        {onServer && voice.hands_free && status && !status.vad_ready && (
+          <>
+            <button type="button" onClick={() => void download(VAD_KEY, commands.downloadVadModel)} disabled={busy[VAD_KEY]} aria-describedby="download-note">
+              {t("settings.voice.download_vad", { size: formatBytes(VAD_SIZE_BYTES) })}
+            </button>
+            <DownloadStatus progress={downloads[VAD_KEY]} model={t("settings.voice.hands_free")} />
+          </>
+        )}
         <label className="checkbox">
           <input
             type="checkbox"
